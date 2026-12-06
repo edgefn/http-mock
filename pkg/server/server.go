@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -135,11 +136,11 @@ func serveRoute(w http.ResponseWriter, r *http.Request, route routes.Route) erro
 	for name, value := range route.Headers {
 		w.Header().Set(name, value)
 	}
-	if route.StreamDelayDuration() <= 0 || !IsStreamContentType(route.ContentType) {
+	if !IsStreamContentType(route.ContentType) || (route.StreamDelayDuration() <= 0 && !containsSleepDirective(body)) {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
 	}
 	w.WriteHeader(route.StatusCode)
-	if route.StreamDelayDuration() > 0 && IsStreamContentType(route.ContentType) {
+	if IsStreamContentType(route.ContentType) && (route.StreamDelayDuration() > 0 || containsSleepDirective(body)) {
 		return writeStreamBody(w, r, body, route.StreamDelayDuration())
 	}
 	_, err = w.Write(body)
@@ -222,24 +223,83 @@ func writeStreamBody(w http.ResponseWriter, r *http.Request, body []byte, delay 
 		if len(chunk) == 0 {
 			continue
 		}
-		if i > 0 {
+		parts, sleeps := extractSleepDirectives(chunk)
+
+		// stream_delay fires between every chunk regardless of sleep directives.
+		if i > 0 && delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+				timer.Stop()
 			case <-r.Context().Done():
 				timer.Stop()
 				return nil
 			}
-			timer.Stop()
 		}
-		if _, err := w.Write(chunk); err != nil {
-			return err
-		}
-		if flusher != nil {
-			flusher.Flush()
+
+		// Write parts interleaved with their sleep durations.
+		for j, part := range parts {
+			if j > 0 {
+				timer := time.NewTimer(sleeps[j-1])
+				select {
+				case <-timer.C:
+					timer.Stop()
+				case <-r.Context().Done():
+					timer.Stop()
+					return nil
+				}
+			}
+			if len(part) > 0 {
+				if _, err := w.Write(part); err != nil {
+					return err
+				}
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
 		}
 	}
 	return nil
+}
+
+// sleepDirectiveRe matches {{sleep <duration>}} placeholders anywhere in a chunk.
+// The capture group holds the raw duration string passed to time.ParseDuration.
+var sleepDirectiveRe = regexp.MustCompile(`\{\{sleep ([^}]+)\}\}`)
+
+// extractSleepDirectives splits chunk at each valid {{sleep <duration>}} directive,
+// returning N+1 content parts and N sleep durations. Directives with an invalid
+// duration are left in place as literal text in the adjacent part.
+// chunk is a \n\n-terminated blob from bytes.SplitAfter.
+func extractSleepDirectives(chunk []byte) (parts [][]byte, sleeps []time.Duration) {
+	matches := sleepDirectiveRe.FindAllSubmatchIndex(chunk, -1)
+	if len(matches) == 0 {
+		return [][]byte{chunk}, nil
+	}
+	var current []byte
+	prev := 0
+	for _, m := range matches {
+		durStr := string(chunk[m[2]:m[3]])
+		d, err := time.ParseDuration(durStr)
+		if err != nil || d < 0 {
+			// Invalid directive: absorb into the current part as literal text.
+			current = append(current, chunk[prev:m[1]]...)
+			prev = m[1]
+			continue
+		}
+		current = append(current, chunk[prev:m[0]]...)
+		parts = append(parts, current)
+		sleeps = append(sleeps, d)
+		current = nil
+		prev = m[1]
+	}
+	parts = append(parts, append(current, chunk[prev:]...))
+	return parts, sleeps
+}
+
+// containsSleepDirective reports whether body contains at least one {{sleep}}
+// directive, used to route into writeStreamBody even when stream_delay is 0.
+func containsSleepDirective(body []byte) bool {
+	return bytes.Contains(body, []byte("{{sleep "))
 }
 
 func IsStreamContentType(contentType string) bool {

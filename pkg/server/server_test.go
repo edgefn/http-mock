@@ -443,6 +443,233 @@ routes:
 	}
 }
 
+func TestServer_SleepDirectiveInStream(t *testing.T) {
+	dataRoot := t.TempDir()
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      {{sleep 20ms}}
+
+      data: one
+
+      {{sleep 20ms}}
+
+      data: two
+
+    content_type: text/event-stream
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length=%q want empty for sleep-directive stream", got)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must not appear in response body, got %q", body)
+	}
+	if !strings.Contains(body, "data: one") || !strings.Contains(body, "data: two") {
+		t.Fatalf("expected both data events in body, got %q", body)
+	}
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 35ms (two 20ms sleep directives)", elapsed)
+	}
+}
+
+// TestServer_SleepDirective_MidEvent_ExtractsSleep verifies that {{sleep}} placed
+// between two lines of the same SSE event is extracted: stripped from the output
+// and its duration applied before writing the event.
+func TestServer_SleepDirective_MidEvent_ExtractsSleep(t *testing.T) {
+	dataRoot := t.TempDir()
+	// YAML block scalar produces:
+	//   data: part1\n{{sleep 20ms}}\ndata: part2\n\n
+	// extractSleepDirectives strips {{sleep 20ms}}, sleepDur=20ms.
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      data: part1
+      {{sleep 20ms}}
+      data: part2
+
+    content_type: text/event-stream
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must be stripped from output, got %q", body)
+	}
+	if !strings.Contains(body, "data: part1") || !strings.Contains(body, "data: part2") {
+		t.Fatalf("expected both data lines in body, got %q", body)
+	}
+	if elapsed < 15*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 15ms (20ms sleep extracted from event)", elapsed)
+	}
+}
+
+// TestServer_SleepDirective_FirstLine_ExtractsSleep verifies that {{sleep}} as
+// the first line of an event (followed by a data line) is extracted: directive
+// stripped, sleep applied, remaining content written.
+func TestServer_SleepDirective_FirstLine_ExtractsSleep(t *testing.T) {
+	dataRoot := t.TempDir()
+	// YAML block scalar produces:
+	//   {{sleep 20ms}}\ndata: hello\n\n
+	// extractSleepDirectives strips {{sleep 20ms}}, stripped="\ndata: hello\n\n".
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      {{sleep 20ms}}
+      data: hello
+
+    content_type: text/event-stream
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must be stripped from output, got %q", body)
+	}
+	if !strings.Contains(body, "data: hello") {
+		t.Fatalf("expected data line in body, got %q", body)
+	}
+	if elapsed < 15*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 15ms (20ms sleep extracted)", elapsed)
+	}
+}
+
+// TestServer_SleepDirective_AfterDoneEvent verifies that a {{sleep}} directive
+// placed after data: [DONE] is consumed as a directive (sleeps, not written).
+func TestServer_SleepDirective_AfterDoneEvent(t *testing.T) {
+	dataRoot := t.TempDir()
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      data: [DONE]
+
+      {{sleep 20ms}}
+
+    content_type: text/event-stream
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must not appear in response body, got %q", body)
+	}
+	if !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("expected [DONE] event in body, got %q", body)
+	}
+	if elapsed < 15*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 15ms (20ms sleep after [DONE])", elapsed)
+	}
+}
+
+func TestServer_SleepDirectiveMixedWithStreamDelay(t *testing.T) {
+	dataRoot := t.TempDir()
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      data: one
+
+      {{sleep 20ms}}
+
+      data: two
+
+      data: three
+
+    content_type: text/event-stream
+    stream_delay: 20ms
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must not appear in response body, got %q", body)
+	}
+	if !strings.Contains(body, "data: one") || !strings.Contains(body, "data: two") || !strings.Contains(body, "data: three") {
+		t.Fatalf("expected all three data events in body, got %q", body)
+	}
+	// stream_delay fires before "data: one"→"data: two" is replaced by sleep directive (20ms),
+	// then stream_delay fires again before "data: three" (20ms). Total >= 40ms.
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 35ms", elapsed)
+	}
+}
+
 func writeFile(t *testing.T, path string, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
