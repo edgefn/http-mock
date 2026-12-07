@@ -270,6 +270,17 @@ var sleepDirectiveRe = regexp.MustCompile(`\{\{sleep ([^}]+)\}\}`)
 // returning N+1 content parts and N sleep durations. Directives with an invalid
 // duration are left in place as literal text in the adjacent part.
 // chunk is a \n\n-terminated blob from bytes.SplitAfter.
+//
+// Supported placements:
+//   Between SSE events (sleep in its own \n\n-delimited chunk):
+//     data: event1\n\n{{sleep 2s}}\n\ndata: event2\n\n
+//   Mid-event (sleep between two data: lines of the same event):
+//     data: first line\n{{sleep 2s}}data: second line\n\n
+//
+// Unsupported: \n{{sleep duration}}\n (directive on its own line within a chunk,
+// not surrounded by \n\n). The directive text is removed but the surrounding \n
+// bytes are preserved; they become adjacent and form a \n\n event boundary,
+// silently splitting one event into two.
 func extractSleepDirectives(chunk []byte) (parts [][]byte, sleeps []time.Duration) {
 	matches := sleepDirectiveRe.FindAllSubmatchIndex(chunk, -1)
 	if len(matches) == 0 {
