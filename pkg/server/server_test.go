@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -441,6 +442,380 @@ routes:
 	if got, want := strings.TrimSpace(rec.Body.String()), `{"id":"a\\b","status":"running"}`; got != want {
 		t.Fatalf(`backslash-in-id body=%q want %q`, got, want)
 	}
+}
+
+func TestServer_SleepDirectiveInStream(t *testing.T) {
+	dataRoot := t.TempDir()
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      {{sleep 20ms}}
+
+      data: one
+
+      {{sleep 20ms}}
+
+      data: two
+
+    content_type: text/event-stream
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length=%q want empty for sleep-directive stream", got)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must not appear in response body, got %q", body)
+	}
+	if !strings.Contains(body, "data: one") || !strings.Contains(body, "data: two") {
+		t.Fatalf("expected both data events in body, got %q", body)
+	}
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 35ms (two 20ms sleep directives)", elapsed)
+	}
+}
+
+// TestServer_SleepDirective_FirstLine_ExtractsSleep verifies that {{sleep}} as
+// the first line of an event (followed by a data line) is extracted: directive
+// stripped, sleep applied, remaining content written.
+func TestServer_SleepDirective_FirstLine_ExtractsSleep(t *testing.T) {
+	dataRoot := t.TempDir()
+	// YAML block scalar produces:
+	//   {{sleep 20ms}}\ndata: hello\n\n
+	// extractSleepDirectives strips {{sleep 20ms}}, stripped="\ndata: hello\n\n".
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      {{sleep 20ms}}
+      data: hello
+
+    content_type: text/event-stream
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must be stripped from output, got %q", body)
+	}
+	if !strings.Contains(body, "data: hello") {
+		t.Fatalf("expected data line in body, got %q", body)
+	}
+	if elapsed < 15*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 15ms (20ms sleep extracted)", elapsed)
+	}
+}
+
+// TestServer_SleepDirective_AfterDoneEvent verifies that a {{sleep}} directive
+// placed after data: [DONE] is consumed as a directive (sleeps, not written).
+func TestServer_SleepDirective_AfterDoneEvent(t *testing.T) {
+	dataRoot := t.TempDir()
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      data: [DONE]
+
+      {{sleep 20ms}}
+
+    content_type: text/event-stream
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must not appear in response body, got %q", body)
+	}
+	if !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("expected [DONE] event in body, got %q", body)
+	}
+	if elapsed < 15*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 15ms (20ms sleep after [DONE])", elapsed)
+	}
+}
+
+func TestServer_SleepDirectiveMixedWithStreamDelay(t *testing.T) {
+	dataRoot := t.TempDir()
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |
+      data: one
+
+      {{sleep 20ms}}
+
+      data: two
+
+      data: three
+
+    content_type: text/event-stream
+    stream_delay: 20ms
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "{{sleep") {
+		t.Fatalf("sleep directive must not appear in response body, got %q", body)
+	}
+	if !strings.Contains(body, "data: one") || !strings.Contains(body, "data: two") || !strings.Contains(body, "data: three") {
+		t.Fatalf("expected all three data events in body, got %q", body)
+	}
+	// stream_delay fires before "data: one"→"data: two" is replaced by sleep directive (20ms),
+	// then stream_delay fires again before "data: three" (20ms). Total >= 40ms.
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 35ms", elapsed)
+	}
+}
+
+func TestExtractSleepDirectives(t *testing.T) {
+	tests := []struct {
+		name         string
+		chunk        string
+		wantCombined string
+		wantSleeps   []time.Duration
+	}{
+		{
+			name:         "no directives",
+			chunk:        "data: hello\n\n",
+			wantCombined: "data: hello\n\n",
+			wantSleeps:   nil,
+		},
+		{
+			// Not a supported placement (mid-event), but documents current behavior:
+			// directive is consumed and trailing '\n' eaten so no spurious \n\n split.
+			name:         "directive on own line within event (unsupported, impl-defined)",
+			chunk:        "data: part1\n{{sleep 20ms}}\ndata: part2\n\n",
+			wantCombined: "data: part1\ndata: part2\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			name:         "directive at chunk start consumed with trailing newline",
+			chunk:        "{{sleep 20ms}}\ndata: hello\n\n",
+			wantCombined: "data: hello\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			name:         "directive after newline with no trailing newline (between field lines)",
+			chunk:        "data: part1\n{{sleep 20ms}}data: part2\n\n",
+			wantCombined: "data: part1\ndata: part2\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			// Mid-line inside a JSON string value → consumed, splits the line.
+			name:         "directive mid-line inside JSON string consumed",
+			chunk:        "data: {\"key\": \"{{sleep 20ms}} value\"}\n\n",
+			wantCombined: "data: {\"key\": \" value\"}\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			// At a line boundary even though the surrounding data is JSON.
+			name:         "directive at line boundary before JSON data consumed",
+			chunk:        "data: {\"delta\":\"part1\"}\n{{sleep 20ms}}data: {\"delta\":\"part2\"}\n\n",
+			wantCombined: "data: {\"delta\":\"part1\"}\ndata: {\"delta\":\"part2\"}\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			name:         "invalid duration at line boundary left as literal",
+			chunk:        "data: prefix\n{{sleep INVALID}}\ndata: suffix\n\n",
+			wantCombined: "data: prefix\n{{sleep INVALID}}\ndata: suffix\n\n",
+			wantSleeps:   nil,
+		},
+		{
+			name:         "multiple directives on own lines",
+			chunk:        "data: a\n{{sleep 10ms}}\ndata: b\n{{sleep 20ms}}\ndata: c\n\n",
+			wantCombined: "data: a\ndata: b\ndata: c\n\n",
+			wantSleeps:   []time.Duration{10 * time.Millisecond, 20 * time.Millisecond},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parts, sleeps := extractSleepDirectives([]byte(tc.chunk))
+			combined := string(bytes.Join(parts, nil))
+			if combined != tc.wantCombined {
+				t.Fatalf("combined=%q want %q", combined, tc.wantCombined)
+			}
+			if len(sleeps) != len(tc.wantSleeps) {
+				t.Fatalf("len(sleeps)=%d want %d: %v", len(sleeps), len(tc.wantSleeps), sleeps)
+			}
+			for i, s := range sleeps {
+				if s != tc.wantSleeps[i] {
+					t.Fatalf("sleeps[%d]=%v want %v", i, s, tc.wantSleeps[i])
+				}
+			}
+		})
+	}
+}
+
+// TestServer_SleepDirective_BetweenEvents verifies two supported sleep placements:
+// a directive in its own \n\n-delimited chunk between events, and a directive
+// inline inside a JSON string value. Both must be stripped and both sleeps must fire.
+//
+// Exact byte output (chunks written in order, \n shown literally):
+//
+//	chunk 0 → "data: {\"delta\":\"hello\"}\n\n"      (written immediately)
+//	chunk 1 → "\n"                                    (one residual byte after directive+\n stripped)
+//	chunk 2 → "data: {\"delta\":\"Hello"              (before 20ms sleep)
+//	           " world\"}\n\n"                        (after sleep)
+//	chunk 3 → "data: [DONE]\n\n"                      (YAML '|+' keep chomping preserves trailing blank)
+//
+// Combined body: "data: {\"delta\":\"hello\"}\n\n\ndata: {\"delta\":\"Hello world\"}\n\ndata: [DONE]\n\n"
+//
+// The residual '\n' from chunk 1 opens a blank-line dispatch cycle with an empty
+// data buffer; spec-compliant SSE clients discard it without firing an event.
+// So the client sees exactly 3 events, not 4.
+func TestServer_SleepDirective_BetweenEvents(t *testing.T) {
+	dataRoot := t.TempDir()
+	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
+routes:
+  - path: /stream
+    method: GET
+    body_inline: |+
+      data: {"delta":"hello"}
+
+      {{sleep 20ms}}
+
+      data: {"delta":"Hello{{sleep 20ms}} world"}
+
+      data: [DONE]
+
+    content_type: text/event-stream
+`)
+
+	srv, err := Load(dataRoot, "routes.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	start := time.Now()
+	srv.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if got, want := rec.Code, http.StatusOK; got != want {
+		t.Fatalf("code=%d want=%d", got, want)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length=%q want empty for sleep-directive stream", got)
+	}
+	body := rec.Body.String()
+
+	// Exact byte sequence: sleep chunk leaves one residual '\n', so three consecutive
+	// newlines appear between the first and second events. The final \n\n terminates
+	// [DONE] as a proper event (|+ keeps the trailing blank line from the YAML).
+	wantBody := "data: {\"delta\":\"hello\"}\n\n\ndata: {\"delta\":\"Hello world\"}\n\ndata: [DONE]\n\n"
+	if body != wantBody {
+		t.Fatalf("body =\n%q\nwant\n%q", body, wantBody)
+	}
+	// SSE event sequence: 3 events (the extra blank line is a no-op per spec).
+	// parseSSEDataEvents does NOT flush on EOF, so [DONE] is dispatched only by
+	// its terminating blank line — confirming standard SSE client behavior.
+	wantEvents := []string{`{"delta":"hello"}`, `{"delta":"Hello world"}`, `[DONE]`}
+	if gotEvents := parseSSEDataEvents(body); !equalStringSlice(gotEvents, wantEvents) {
+		t.Fatalf("SSE events = %v\nwant       %v", gotEvents, wantEvents)
+	}
+	// Both 20ms sleeps must have fired.
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("elapsed=%s want at least 35ms (two 20ms sleeps)", elapsed)
+	}
+}
+
+// parseSSEDataEvents parses a text/event-stream body and returns the data
+// payload of each dispatched event in order. Per SSE spec §9.2.6:
+//   - A blank line dispatches the accumulated data buffer as an event.
+//   - A blank line with an empty buffer is silently discarded.
+//   - Buffered data at EOF is NOT dispatched (no EOF flush), mirroring
+//     standard SSE client behavior. Fixtures must end with \n\n so the
+//     last event is properly terminated and dispatched before EOF.
+//
+// Only "data:" fields are considered; other fields (event:, id:, etc.) are
+// ignored for simplicity.
+func parseSSEDataEvents(body string) []string {
+	var events []string
+	var buf []string
+	for _, line := range strings.Split(body, "\n") {
+		if line == "" {
+			if len(buf) > 0 {
+				events = append(events, strings.Join(buf, "\n"))
+				buf = nil
+			}
+		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
+			buf = append(buf, strings.TrimPrefix(after, " "))
+		}
+	}
+	// No EOF flush: a spec-compliant client only dispatches on blank lines.
+	return events
+}
+
+func equalStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func writeFile(t *testing.T, path string, content string) {

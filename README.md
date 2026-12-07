@@ -326,6 +326,53 @@ routes:
     stream_delay: 1s
 ```
 
+### 内联延迟指令 `{{sleep <duration>}}`
+
+SSE fixture 文件（`content_type: text/event-stream`）和行内 `body_inline` 支持在响应体内直接嵌入延迟指令：
+
+```
+event: response.created
+data: {"type":"response.created"}
+
+{{sleep 500ms}}
+event: response.completed
+data: {"type":"response.completed","usage":{"input_tokens":10,"output_tokens":5}}
+
+data: [DONE]
+```
+
+写出第一个事件后等待 500 ms，再写出后续内容；`stream_delay` 和 `{{sleep}}` 可以同时使用，各自独立生效。
+
+`{{sleep}}` 也可以嵌入同一事件的两条 `data:` 行之间，使 sleep 在写出第一行后、第二行前触发。要让两条 `data:` 行拼接后仍为合法 JSON，需在 JSON token 边界处分割——即在 `]` 或 `}` 等 token 之后、下一个 `,` 之前换行；SSE 规范插入的 `\n` 位于 token 之间属于合法 whitespace：
+
+```
+data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]
+{{sleep 500ms}}data: ,"usage":null}
+
+```
+
+两条 `data:` 行的拼接结果为 `{"choices":[...]` + `\n` + `,"usage":null}`，`\n` 位于 `]` 和 `,` 之间，是合法的 JSON whitespace，整体为合法 JSON 对象。
+
+若 `{{sleep}}` 前有空行（`\n\n` 事件边界），前一个事件已先行分发，sleep 触发时开始的是新事件，两条 `data:` 行不会拼接。
+
+**注意**：`{{sleep}}` 会匹配响应体任意位置，包括 SSE 注释行（以 `:` 开头的行）。在注释中写 `{{sleep 90s}}` 会触发 90 s 等待。避免在注释文本中出现 `{{sleep ` 字节序列。
+
+**保留语法**：`{{sleep <duration>}}` 是保留的 fixture 指令。任何合法非负 duration 的匹配都会被消费并执行等待，**无论出现在响应体的哪个位置，包括 JSON 字符串值内部**。例如：
+
+```
+data: {"delta":"Hello{{sleep 100ms}} world"}
+```
+
+输出的不是完整的 `data: {"delta":"Hello{{sleep 100ms}} world"}` ——`{{sleep 100ms}}` 会被提取并执行等待，实际写出的是 `data: {"delta":"Hello` 后暂停 100 ms 再写出 ` world"}`。
+
+如果 fixture 文件需要在响应体中原样输出 `{{sleep ...}}` 文本，可以在 JSON 字符串中对花括号使用 JSON Unicode 转义（`\u007b` 代表 `{`，`\u007d` 代表 `}`）。例如，fixture 文件应写为：
+
+```
+data: {"delta":"\u007b\u007bsleep 100ms\u007d\u007d world"}
+```
+
+fixture 文件中不出现原始的 `{{sleep ` 字节序列，服务端不会触发该指令；客户端解析 JSON 后得到的字符串仍是正常的 `{{sleep 100ms}} world`。指令仅对 `text/event-stream` 响应生效；`application/json` 等其他响应不处理此指令。
+
 ## 错误码
 
 - `404 mock route not found`：没有任何路径匹配。

@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -135,11 +136,11 @@ func serveRoute(w http.ResponseWriter, r *http.Request, route routes.Route) erro
 	for name, value := range route.Headers {
 		w.Header().Set(name, value)
 	}
-	if route.StreamDelayDuration() <= 0 || !IsStreamContentType(route.ContentType) {
+	if !IsStreamContentType(route.ContentType) || (route.StreamDelayDuration() <= 0 && !containsSleepDirective(body)) {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
 	}
 	w.WriteHeader(route.StatusCode)
-	if route.StreamDelayDuration() > 0 && IsStreamContentType(route.ContentType) {
+	if IsStreamContentType(route.ContentType) && (route.StreamDelayDuration() > 0 || containsSleepDirective(body)) {
 		return writeStreamBody(w, r, body, route.StreamDelayDuration())
 	}
 	_, err = w.Write(body)
@@ -222,24 +223,122 @@ func writeStreamBody(w http.ResponseWriter, r *http.Request, body []byte, delay 
 		if len(chunk) == 0 {
 			continue
 		}
-		if i > 0 {
+		parts, sleeps := extractSleepDirectives(chunk)
+
+		// stream_delay fires between every chunk regardless of sleep directives.
+		if i > 0 && delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+				timer.Stop()
 			case <-r.Context().Done():
 				timer.Stop()
 				return nil
 			}
-			timer.Stop()
 		}
-		if _, err := w.Write(chunk); err != nil {
-			return err
-		}
-		if flusher != nil {
-			flusher.Flush()
+
+		// Write parts interleaved with their sleep durations.
+		for j, part := range parts {
+			if j > 0 {
+				timer := time.NewTimer(sleeps[j-1])
+				select {
+				case <-timer.C:
+					timer.Stop()
+				case <-r.Context().Done():
+					timer.Stop()
+					return nil
+				}
+			}
+			if len(part) > 0 {
+				if _, err := w.Write(part); err != nil {
+					return err
+				}
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
 		}
 	}
 	return nil
+}
+
+// sleepDirectiveRe matches {{sleep <duration>}} placeholders anywhere in a chunk.
+// The capture group holds the raw duration string passed to time.ParseDuration.
+// {{sleep ...}} is a reserved fixture directive: any match with a valid,
+// non-negative duration is consumed as a sleep instruction regardless of where
+// it appears, including inside JSON string values. Fixture bodies that need
+// the literal text in a response must use an alternative encoding, for example
+// JSON Unicode escapes for the curly braces (0x7B and 0x7D).
+var sleepDirectiveRe = regexp.MustCompile(`\{\{sleep ([^}]+)\}\}`)
+
+// extractSleepDirectives splits chunk at each valid {{sleep <duration>}} directive,
+// returning N+1 content parts and N sleep durations. Any directive with a valid
+// non-negative duration is consumed regardless of its position in the chunk,
+// including inside JSON string values or mid-line. Directives with an invalid
+// duration are left as literal text.
+// chunk is a \n\n-terminated blob from bytes.SplitAfter.
+//
+// {{sleep ...}} is a reserved pattern; see sleepDirectiveRe for escape guidance.
+//
+// Supported placements:
+//
+//   - Directive in its own \n\n-delimited chunk (between events):
+//     data: event1\n\n{{sleep 2s}}\n\ndata: event2\n\n
+//     Writes event1, sleeps, writes one residual '\n' byte, writes event2.
+//     The residual '\n' is an extra blank line: it opens a dispatch cycle with
+//     an empty data buffer, which spec-compliant SSE clients silently discard
+//     (SSE spec §9.2.6: "If the data buffer is an empty string, return.").
+//
+//   - Directive on its own line within a chunk (\n{{sleep dur}}\nfield):
+//     data: a\n{{sleep 2s}}\ndata: b\n\n
+//     Writes "data: a\n", sleeps, writes "data: b\n\n" — one event with two data fields.
+//     The trailing '\n' after an own-line directive is consumed to prevent the '\n' before
+//     it from pairing with it to form a spurious '\n\n' SSE event boundary.
+//
+//   - Directive inline within a line, e.g. inside a JSON string value:
+//     data: {"delta":"Hello{{sleep 2s}} world"}\n\n
+//     Writes 'data: {"delta":"Hello', sleeps, writes ' world"}\n\n' — partial line writes.
+func extractSleepDirectives(chunk []byte) (parts [][]byte, sleeps []time.Duration) {
+	matches := sleepDirectiveRe.FindAllSubmatchIndex(chunk, -1)
+	if len(matches) == 0 {
+		return [][]byte{chunk}, nil
+	}
+	var current []byte
+	prev := 0
+	for _, m := range matches {
+		durStr := string(chunk[m[2]:m[3]])
+		d, err := time.ParseDuration(durStr)
+		if err != nil || d < 0 {
+			// Invalid directive: absorb into the current part as literal text.
+			current = append(current, chunk[prev:m[1]]...)
+			prev = m[1]
+			continue
+		}
+		current = append(current, chunk[prev:m[0]]...)
+		parts = append(parts, current)
+		sleeps = append(sleeps, d)
+		current = nil
+		prev = m[1]
+		// For own-line directives (at chunk start or preceded by '\n'), consume
+		// the trailing '\n' that immediately follows. Without this, the '\n'
+		// ending the previous line pairs with the '\n' after the directive to
+		// form a spurious '\n\n' SSE event boundary.
+		// e.g. chunk "data: a\n{{sleep 2s}}\ndata: b\n\n":
+		//   without: parts end '\n', remaining starts '\n' → "data: a\n\ndata: b\n\n" (two events)
+		//   with:    prev skips the trailing '\n' → remaining is "data: b\n\n" (one event)
+		atLineStart := m[0] == 0 || chunk[m[0]-1] == '\n'
+		if atLineStart && prev < len(chunk) && chunk[prev] == '\n' {
+			prev++
+		}
+	}
+	parts = append(parts, append(current, chunk[prev:]...))
+	return parts, sleeps
+}
+
+// containsSleepDirective reports whether body contains at least one {{sleep}}
+// directive, used to route into writeStreamBody even when stream_delay is 0.
+func containsSleepDirective(body []byte) bool {
+	return bytes.Contains(body, []byte("{{sleep "))
 }
 
 func IsStreamContentType(contentType string) bool {
