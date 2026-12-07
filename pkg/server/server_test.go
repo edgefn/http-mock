@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -490,52 +491,6 @@ routes:
 	}
 }
 
-// TestServer_SleepDirective_MidEvent_ExtractsSleep verifies that {{sleep}} placed
-// between two lines of the same SSE event is extracted: stripped from the output
-// and its duration applied before writing the event.
-func TestServer_SleepDirective_MidEvent_ExtractsSleep(t *testing.T) {
-	dataRoot := t.TempDir()
-	// YAML block scalar produces:
-	//   data: part1\n{{sleep 20ms}}\ndata: part2\n\n
-	// extractSleepDirectives strips {{sleep 20ms}}, sleepDur=20ms.
-	writeFile(t, filepath.Join(dataRoot, "routes.yaml"), `
-routes:
-  - path: /stream
-    method: GET
-    body_inline: |
-      data: part1
-      {{sleep 20ms}}
-      data: part2
-
-    content_type: text/event-stream
-`)
-
-	srv, err := Load(dataRoot, "routes.yaml")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
-	start := time.Now()
-	srv.ServeHTTP(rec, req)
-	elapsed := time.Since(start)
-
-	if got, want := rec.Code, http.StatusOK; got != want {
-		t.Fatalf("code=%d want=%d", got, want)
-	}
-	body := rec.Body.String()
-	if strings.Contains(body, "{{sleep") {
-		t.Fatalf("sleep directive must be stripped from output, got %q", body)
-	}
-	if !strings.Contains(body, "data: part1") || !strings.Contains(body, "data: part2") {
-		t.Fatalf("expected both data lines in body, got %q", body)
-	}
-	if elapsed < 15*time.Millisecond {
-		t.Fatalf("elapsed=%s want at least 15ms (20ms sleep extracted from event)", elapsed)
-	}
-}
-
 // TestServer_SleepDirective_FirstLine_ExtractsSleep verifies that {{sleep}} as
 // the first line of an event (followed by a data line) is extracted: directive
 // stripped, sleep applied, remaining content written.
@@ -667,6 +622,86 @@ routes:
 	// then stream_delay fires again before "data: three" (20ms). Total >= 40ms.
 	if elapsed < 35*time.Millisecond {
 		t.Fatalf("elapsed=%s want at least 35ms", elapsed)
+	}
+}
+
+func TestExtractSleepDirectives(t *testing.T) {
+	tests := []struct {
+		name         string
+		chunk        string
+		wantCombined string
+		wantSleeps   []time.Duration
+	}{
+		{
+			name:         "no directives",
+			chunk:        "data: hello\n\n",
+			wantCombined: "data: hello\n\n",
+			wantSleeps:   nil,
+		},
+		{
+			// Not a supported placement (mid-event), but documents current behavior:
+			// directive is consumed and trailing '\n' eaten so no spurious \n\n split.
+			name:         "directive on own line within event (unsupported, impl-defined)",
+			chunk:        "data: part1\n{{sleep 20ms}}\ndata: part2\n\n",
+			wantCombined: "data: part1\ndata: part2\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			name:         "directive at chunk start consumed with trailing newline",
+			chunk:        "{{sleep 20ms}}\ndata: hello\n\n",
+			wantCombined: "data: hello\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			name:         "directive after newline with no trailing newline (between field lines)",
+			chunk:        "data: part1\n{{sleep 20ms}}data: part2\n\n",
+			wantCombined: "data: part1\ndata: part2\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			// Not at a line boundary (preceded by '"', not '\n') → left as literal.
+			name:         "directive mid-line not at line boundary left as literal",
+			chunk:        "data: {\"key\": \"{{sleep 2s}} value\"}\n\n",
+			wantCombined: "data: {\"key\": \"{{sleep 2s}} value\"}\n\n",
+			wantSleeps:   nil,
+		},
+		{
+			// At a line boundary even though the surrounding data is JSON.
+			name:         "directive at line boundary before JSON data consumed",
+			chunk:        "data: {\"delta\":\"part1\"}\n{{sleep 20ms}}data: {\"delta\":\"part2\"}\n\n",
+			wantCombined: "data: {\"delta\":\"part1\"}\ndata: {\"delta\":\"part2\"}\n\n",
+			wantSleeps:   []time.Duration{20 * time.Millisecond},
+		},
+		{
+			name:         "invalid duration at line boundary left as literal",
+			chunk:        "data: prefix\n{{sleep INVALID}}\ndata: suffix\n\n",
+			wantCombined: "data: prefix\n{{sleep INVALID}}\ndata: suffix\n\n",
+			wantSleeps:   nil,
+		},
+		{
+			name:         "multiple directives on own lines",
+			chunk:        "data: a\n{{sleep 10ms}}\ndata: b\n{{sleep 20ms}}\ndata: c\n\n",
+			wantCombined: "data: a\ndata: b\ndata: c\n\n",
+			wantSleeps:   []time.Duration{10 * time.Millisecond, 20 * time.Millisecond},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parts, sleeps := extractSleepDirectives([]byte(tc.chunk))
+			combined := string(bytes.Join(parts, nil))
+			if combined != tc.wantCombined {
+				t.Fatalf("combined=%q want %q", combined, tc.wantCombined)
+			}
+			if len(sleeps) != len(tc.wantSleeps) {
+				t.Fatalf("len(sleeps)=%d want %d: %v", len(sleeps), len(tc.wantSleeps), sleeps)
+			}
+			for i, s := range sleeps {
+				if s != tc.wantSleeps[i] {
+					t.Fatalf("sleeps[%d]=%v want %v", i, s, tc.wantSleeps[i])
+				}
+			}
+		})
 	}
 }
 

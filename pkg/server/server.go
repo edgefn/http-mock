@@ -267,20 +267,36 @@ func writeStreamBody(w http.ResponseWriter, r *http.Request, body []byte, delay 
 var sleepDirectiveRe = regexp.MustCompile(`\{\{sleep ([^}]+)\}\}`)
 
 // extractSleepDirectives splits chunk at each valid {{sleep <duration>}} directive,
-// returning N+1 content parts and N sleep durations. Directives with an invalid
-// duration are left in place as literal text in the adjacent part.
+// returning N+1 content parts and N sleep durations. Only directives at a line
+// boundary (at chunk start or immediately after '\n') are consumed; mid-line
+// occurrences (e.g. inside a JSON string value) are left as literal text.
+// Directives with an invalid duration are also left as literal text.
 // chunk is a \n\n-terminated blob from bytes.SplitAfter.
 //
 // Supported placements:
-//   Between SSE events (sleep in its own \n\n-delimited chunk):
+//   - Directive in its own \n\n-delimited chunk (between events). bytes.SplitAfter
+//     isolates it at chunk position 0 (m[0]==0). The own-line rule also consumes
+//     the trailing '\n', leaving the second '\n' of the \n\n separator, which the
+//     SSE client receives as an empty event dispatch:
 //     data: event1\n\n{{sleep 2s}}\n\ndata: event2\n\n
-//   Mid-event (sleep between two data: lines of the same event):
-//     data: first line\n{{sleep 2s}}data: second line\n\n
+//   - Directive at the start of a line (\n{{sleep 2s}}<field>) with content
+//     immediately following on the same line and no trailing '\n' after the
+//     directive. The next SSE field is written after the sleep with no spurious
+//     \n\n boundary:
+//     data: part1\n{{sleep 2s}}data: part2\n\n
 //
-// Unsupported: \n{{sleep duration}}\n (directive on its own line within a chunk,
-// not surrounded by \n\n). The directive text is removed but the surrounding \n
-// bytes are preserved; they become adjacent and form a \n\n event boundary,
-// silently splitting one event into two.
+// Not supported: directive on its own line inside a chunk (\n{{sleep dur}}\n).
+// This satisfies the line-boundary condition (chunk[m[0]-1]=='\n') so the code
+// will consume it, but streaming semantics are not well-defined (partial event
+// writes interleaved with sleeps). Use the own-chunk placement instead.
+//
+// Not matched: directive preceded by non-'\n' content (not at a line boundary),
+// such as one that appears inside a JSON string value:
+//
+//	data: {"key": "{{sleep 2s}} value"}\n\n  ← '{{' preceded by '"', not '\n'
+//
+// A directive at a line boundary is matched even when the surrounding SSE data
+// is JSON (e.g. \n{{sleep 2s}}data: {"delta":"text"} is a valid placement).
 func extractSleepDirectives(chunk []byte) (parts [][]byte, sleeps []time.Duration) {
 	matches := sleepDirectiveRe.FindAllSubmatchIndex(chunk, -1)
 	if len(matches) == 0 {
@@ -289,6 +305,15 @@ func extractSleepDirectives(chunk []byte) (parts [][]byte, sleeps []time.Duratio
 	var current []byte
 	prev := 0
 	for _, m := range matches {
+		// Only consume directives at a line boundary (chunk start or after '\n').
+		// e.g. "{{sleep 2s}}..."              → m[0]==0            → consumed
+		//      "data: hello\n{{sleep 2s}}..." → chunk[m[0]-1]=='\n' → consumed
+		//      "data: {\"k\":\"{{sleep 2s}}\"}" → chunk[m[0]-1]=='"' → left as literal
+		if m[0] > 0 && chunk[m[0]-1] != '\n' {
+			current = append(current, chunk[prev:m[1]]...)
+			prev = m[1]
+			continue
+		}
 		durStr := string(chunk[m[2]:m[3]])
 		d, err := time.ParseDuration(durStr)
 		if err != nil || d < 0 {
@@ -302,6 +327,15 @@ func extractSleepDirectives(chunk []byte) (parts [][]byte, sleeps []time.Duratio
 		sleeps = append(sleeps, d)
 		current = nil
 		prev = m[1]
+		// If the directive occupied its own line, consume the trailing '\n' so the
+		// preceding '\n' (end of the previous field line) does not pair with it to
+		// form a spurious '\n\n' SSE event boundary.
+		// e.g. chunk "data: a\n{{sleep 2s}}\ndata: b\n\n":
+		//   without: last appended part ends '\n', remaining starts '\n' → "data: a\n\ndata: b\n\n" (two events)
+		//   with:    prev skips the trailing '\n' → remaining is "data: b\n\n" (one event)
+		if prev < len(chunk) && chunk[prev] == '\n' {
+			prev++
+		}
 	}
 	parts = append(parts, append(current, chunk[prev:]...))
 	return parts, sleeps
