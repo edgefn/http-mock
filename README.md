@@ -326,6 +326,50 @@ routes:
     stream_delay: 1s
 ```
 
+### 内联延迟指令 `{{sleep <duration>}}`
+
+SSE fixture 文件（`content_type: text/event-stream`）和行内 `body_inline` 支持在响应体内直接嵌入延迟指令：
+
+```
+event: response.created
+data: {"type":"response.created"}
+
+{{sleep 500ms}}
+event: response.completed
+data: {"type":"response.completed","usage":{"input_tokens":10,"output_tokens":5}}
+
+data: [DONE]
+```
+
+写出第一个事件后等待 500 ms，再写出后续内容；`stream_delay` 和 `{{sleep}}` 可以同时使用，各自独立生效。
+
+`{{sleep}}` 也可以紧接在事件边界（空行）之后、下一个 `data:` 行之前，使 sleep 在前一个事件写出后、下一个事件开始前触发：
+
+```
+data: {"delta":"Hello"}
+
+{{sleep 500ms}}data: {"delta":" world"}
+
+```
+
+**注意**：`{{sleep}}` 前必须有空行以完成前一个事件（`\n\n` 边界），否则两条 `data:` 行会被 SSE 规范视为同一事件并以 `\n` 拼接，结果不是合法的单一 JSON。
+
+**保留语法**：`{{sleep <duration>}}` 是保留的 fixture 指令。任何合法非负 duration 的匹配都会被消费并执行等待，**无论出现在响应体的哪个位置，包括 JSON 字符串值内部**。例如：
+
+```
+data: {"delta":"Hello{{sleep 100ms}} world"}
+```
+
+输出的不是完整的 `data: {"delta":"Hello{{sleep 100ms}} world"}` ——`{{sleep 100ms}}` 会被提取并执行等待，实际写出的是 `data: {"delta":"Hello` 后暂停 100 ms 再写出 ` world"}`。
+
+如果 fixture 文件需要在响应体中原样输出 `{{sleep ...}}` 文本，可以在 JSON 字符串中对花括号使用 JSON Unicode 转义。例如：
+
+```
+data: {"delta":"{{sleep 100ms}} world"}
+```
+
+fixture 文件中不出现原始的 `{{sleep ` 字节序列，服务端不会触发该指令；客户端解析 JSON 后得到的字符串仍是正常的 `{{sleep 100ms}} world`。指令仅对 `text/event-stream` 响应生效；`application/json` 等其他响应不处理此指令。
+
 ## 错误码
 
 - `404 mock route not found`：没有任何路径匹配。
