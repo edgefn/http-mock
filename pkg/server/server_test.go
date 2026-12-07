@@ -715,13 +715,12 @@ func TestExtractSleepDirectives(t *testing.T) {
 //	chunk 1 → "\n"                                    (one residual byte after directive+\n stripped)
 //	chunk 2 → "data: {\"delta\":\"Hello"              (before 20ms sleep)
 //	           " world\"}\n\n"                        (after sleep)
-//	chunk 3 → "data: [DONE]\n"                        (YAML '|' clip chomping: one trailing \n)
+//	chunk 3 → "data: [DONE]\n\n"                      (YAML '|+' keep chomping preserves trailing blank)
 //
-// Combined body: "data: {\"delta\":\"hello\"}\n\n\ndata: {\"delta\":\"Hello world\"}\n\ndata: [DONE]\n"
+// Combined body: "data: {\"delta\":\"hello\"}\n\n\ndata: {\"delta\":\"Hello world\"}\n\ndata: [DONE]\n\n"
 //
 // The residual '\n' from chunk 1 opens a blank-line dispatch cycle with an empty
 // data buffer; spec-compliant SSE clients discard it without firing an event.
-// The [DONE] chunk ends with '\n' only (no \n\n): clients dispatch it on EOF.
 // So the client sees exactly 3 events, not 4.
 func TestServer_SleepDirective_BetweenEvents(t *testing.T) {
 	dataRoot := t.TempDir()
@@ -729,7 +728,7 @@ func TestServer_SleepDirective_BetweenEvents(t *testing.T) {
 routes:
   - path: /stream
     method: GET
-    body_inline: |
+    body_inline: |+
       data: {"delta":"hello"}
 
       {{sleep 20ms}}
@@ -761,12 +760,15 @@ routes:
 	body := rec.Body.String()
 
 	// Exact byte sequence: sleep chunk leaves one residual '\n', so three consecutive
-	// newlines appear between the first and second events.
-	wantBody := "data: {\"delta\":\"hello\"}\n\n\ndata: {\"delta\":\"Hello world\"}\n\ndata: [DONE]\n"
+	// newlines appear between the first and second events. The final \n\n terminates
+	// [DONE] as a proper event (|+ keeps the trailing blank line from the YAML).
+	wantBody := "data: {\"delta\":\"hello\"}\n\n\ndata: {\"delta\":\"Hello world\"}\n\ndata: [DONE]\n\n"
 	if body != wantBody {
 		t.Fatalf("body =\n%q\nwant\n%q", body, wantBody)
 	}
 	// SSE event sequence: 3 events (the extra blank line is a no-op per spec).
+	// parseSSEDataEvents does NOT flush on EOF, so [DONE] is dispatched only by
+	// its terminating blank line — confirming standard SSE client behavior.
 	wantEvents := []string{`{"delta":"hello"}`, `{"delta":"Hello world"}`, `[DONE]`}
 	if gotEvents := parseSSEDataEvents(body); !equalStringSlice(gotEvents, wantEvents) {
 		t.Fatalf("SSE events = %v\nwant       %v", gotEvents, wantEvents)
@@ -778,9 +780,15 @@ routes:
 }
 
 // parseSSEDataEvents parses a text/event-stream body and returns the data
-// payload of each dispatched event in order. Per SSE spec §9.2.6, blank lines
-// with an empty accumulated data buffer are silently discarded without firing
-// an event. Only "data:" fields are considered; other fields are ignored.
+// payload of each dispatched event in order. Per SSE spec §9.2.6:
+//   - A blank line dispatches the accumulated data buffer as an event.
+//   - A blank line with an empty buffer is silently discarded.
+//   - Buffered data at EOF is NOT dispatched (no EOF flush), mirroring
+//     standard SSE client behavior. Fixtures must end with \n\n so the
+//     last event is properly terminated and dispatched before EOF.
+//
+// Only "data:" fields are considered; other fields (event:, id:, etc.) are
+// ignored for simplicity.
 func parseSSEDataEvents(body string) []string {
 	var events []string
 	var buf []string
@@ -794,9 +802,7 @@ func parseSSEDataEvents(body string) []string {
 			buf = append(buf, strings.TrimPrefix(after, " "))
 		}
 	}
-	if len(buf) > 0 {
-		events = append(events, strings.Join(buf, "\n"))
-	}
+	// No EOF flush: a spec-compliant client only dispatches on blank lines.
 	return events
 }
 

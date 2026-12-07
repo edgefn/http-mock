@@ -264,6 +264,11 @@ func writeStreamBody(w http.ResponseWriter, r *http.Request, body []byte, delay 
 
 // sleepDirectiveRe matches {{sleep <duration>}} placeholders anywhere in a chunk.
 // The capture group holds the raw duration string passed to time.ParseDuration.
+// {{sleep ...}} is a reserved fixture directive: any match with a valid,
+// non-negative duration is consumed as a sleep instruction regardless of where
+// it appears, including inside JSON string values. Fixture bodies that need
+// the literal text in a response must use an alternative encoding, for example
+// JSON Unicode escapes for the curly braces (0x7B and 0x7D).
 var sleepDirectiveRe = regexp.MustCompile(`\{\{sleep ([^}]+)\}\}`)
 
 // extractSleepDirectives splits chunk at each valid {{sleep <duration>}} directive,
@@ -272,6 +277,8 @@ var sleepDirectiveRe = regexp.MustCompile(`\{\{sleep ([^}]+)\}\}`)
 // including inside JSON string values or mid-line. Directives with an invalid
 // duration are left as literal text.
 // chunk is a \n\n-terminated blob from bytes.SplitAfter.
+//
+// {{sleep ...}} is a reserved pattern; see sleepDirectiveRe for escape guidance.
 //
 // Supported placements:
 //
