@@ -54,8 +54,6 @@ jobs:
           client-id: ${{ vars.CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           owner: edgefn
-          repositories: |
-            http-mock
 
       - name: Setup Go
         uses: actions/setup-go@v7
@@ -89,8 +87,6 @@ jobs:
           client-id: ${{ vars.CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           owner: edgefn
-          repositories: |
-            http-mock
 
       - name: Setup QEMU
         uses: docker/setup-qemu-action@v3
