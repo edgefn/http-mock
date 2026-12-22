@@ -45,16 +45,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # 用 GitHub App installation token 替代内置 secrets.GITHUB_TOKEN，
-      # token 有效期 1 小时，actions/create-github-app-token 会自动 setSecret
-      - name: Create GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.CI_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
-          owner: edgefn
-
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
@@ -68,7 +58,7 @@ jobs:
           version: latest
           args: release --clean
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   docker:
     needs: verify-main
@@ -78,15 +68,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
-      # ghcr 推送使用 App installation token；Basic auth 用户名不参与鉴权，身份由 token 决定
-      - name: Create GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.CI_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
-          owner: edgefn
 
       - name: Setup QEMU
         uses: docker/setup-qemu-action@v3
@@ -114,8 +95,8 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
-          username: x-access-token
-          password: ${{ steps.app-token.outputs.token }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and publish image
         uses: docker/build-push-action@v6
